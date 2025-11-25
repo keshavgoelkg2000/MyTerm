@@ -1,195 +1,179 @@
-# DESIGNDOC - MyTerm Custom Terminal
-
-## Overview
-This document describes the internal design and implementation details of **MyTerm**, a GUI-based custom terminal emulator built using the **FLTK** library in C++.  
-It covers each major feature, explaining its purpose, design, and implementation.
+# Design Document  
+**Project:** MyTerm
+**Course:** CS69201 – Computing Lab Project
+**Author:** Keshav Goel 
+**Roll Number:** 25CS60R26 
 
 ---
 
-## 1. Multi-Tab Architecture
+## 1. Graphical User Interface
 
 ### Goal
-Allow users to open, close, and switch between multiple independent terminal tabs.
+Design and implement a terminal-like graphical interface using the **FLTK (Fast Light Toolkit)** library to simulate an interactive shell window with multiple tabs.
 
-### Design
-- Each tab is represented by a `TabState` structure containing:
-  - Pointers to FLTK widgets (`Fl_Group`, `Fl_Multiline_Output`, `Fl_Input`)
-  - The current process PID, buffers, and input state
-- Tabs are managed via a global `std::vector<TabState*> tabList`.
-- New tabs are created with **Ctrl+T** or via the **"+"** button.
-- Tabs can be closed with **Ctrl+Q** or the **"×"** button in the tab label.
-- Each tab maintains its own:
-  - Command history
-  - Running process (PID)
-  - Multiline input buffer
-  - Working directory
+### Design Idea
+The interface uses a **main window** (`Fl_Window`) containing an **FL_Tabs** widget that hosts multiple terminal sessions. Each tab holds an **output region** and an **input box**. 
+- `Fl_Multiline_Output`: Displays the command output, simulating the shell’s standard output. 
+- `MyInput`: A subclass of `Fl_Input` that customizes user input behavior, intercepting keystrokes for shortcuts and command submission. 
+
+Each session is represented by a `TabState` structure that stores its process data, child PIDs, I/O pipe descriptors, and command history context.
+
+### Core Concept
+A GUI layer (event-driven FLTK callbacks) manages terminal state. Input and output are bound through user-defined event handlers—particularly `handleEnter()` for Enter key events and `handleAutocomplete()` for tab completion.
 
 ---
 
-## 2. Non-Blocking Command Execution
+## 2. Run an External Command
 
 ### Goal
-Allow running external shell commands (like `ls`, `ping`, etc.) without freezing the GUI.
+Execute commands entered in the input box using Linux system calls and display their output in the GUI.
 
-### Design
-- Implemented in `startCommand()`.
-- Uses `fork()` + `execvp()` to execute child processes.
-- Output is captured through a non-blocking pipe (`fcntl(O_NONBLOCK)`).
-- FLTK’s `Fl::add_timeout()` is used to periodically read output and update the GUI asynchronously.
-- Prevents GUI blocking for long-running commands (e.g., `ping`, `sleep`).
-- **Ctrl+C** sends SIGINT to terminate running process.
-- **Ctrl+Z** sends SIGTSTP to suspend.
+### Design Idea
+FLTK’s event callback spawns a UNIX process pipeline when a command is entered. The implementation uses:
+- `fork()`: To spawn a child process.
+- `pipe()`: To capture output.
+- `execvp()`: To replace the child’s image with the command binary. 
+
+The parent process monitors the output file descriptor non-blockingly, updating the GUI via the `checkCommandOutput()` timer callback.
+
+### Core Concept
+The architecture decouples **process execution** from **GUI rendering** using asynchronous file descriptors, ensuring seamless, non-blocking operation.
 
 ---
 
-## 3. Multiline Input Handling
+## 3. Multiline Unicode Input
 
 ### Goal
-Support multi-line commands (like in bash) where a line ending with `\` continues input.
+Allow multi-line command input using a backslash continuation (`\`) while supporting wide Unicode text input.
 
-### Design
-- The flag `continueML` in `TabState` tracks if command continuation is active.
-- Commands ending with `\` are stored temporarily in `mlBuf`.
-- When the final line (not ending in `\`) is entered, the accumulated command is executed as one.
+### Design Idea
+The input box detects a trailing backslash, prompting continuation through the `continueML` flag in `TabState`. Unicode input is handled via FLTK’s internal UTF-8 widget rendering and UTF-safe fonts (`setlocale`, Noto font).
+
+### Core Concept
+The terminal maintains continuity across multi-line commands, assembling input buffer fragments until execution triggers.
 
 ---
 
-## 4. Pipes and Redirection
+## 4. Input Redirection
 
 ### Goal
-Support shell-style command chaining with `|`, `>`, and `<`.
+Redirect standard input from a file using `< filename`.
 
-### Design
-- Parsing handled by helper functions:
-  - `splitPipe(string &cmd)`
-  - `redirect(string &cmd)`
-  - `pipes(string &cmd)`
-- Each segment of the pipe chain is executed using multiple forks and inter-process pipes.
-- `dup2()` is used for input/output redirection.
+### Design Idea
+The parser inspects the command for `<` and extracts the filename token. The new file descriptor replaces standard input via `dup2(fd, STDIN_FILENO)`. 
+
+### Core Concept
+A minimal parser in `redirect()` modifies file descriptors before executing the binary, thereby integrating POSIX redirection semantics seamlessly.
 
 ---
 
-## 5. Built-in Commands (`cd`, `history`)
-
-### Design
-- `cd` implemented in-process using `chdir()` and updates the prompt dynamically (`user@host:cwd>`).
-- `history` command loads and displays commands stored in `~/.myterm_history`.
-- Commands are logged via `saveToHistory()` and loaded via `loadHistory()`.
-
----
-
-## 6. Process Control (Ctrl+C / Ctrl+Z)
-
-### Design
-- **Ctrl+C (SIGINT)** terminates the active foreground process using `kill(pid, SIGINT)`.
-- **Ctrl+Z (SIGTSTP)** suspends it (`kill(pid, SIGTSTP)`).
-- Handled in `shortcuts()` via FLTK’s event system.
-
----
-
-## 7. Command History and Reverse Search
-
-### Design
-- Command history persisted to a file (`~/.myterm_history`).
-- **Ctrl+R** activates reverse-i-search mode.
-- User enters a search term, and matches are found using:
-  - `searchHistory()`
-  - `longestCommonSubstring()` for partial matching.
-
----
-
-## 8. Autocomplete (Tab Key)
-
-### Design
-- Triggered on `FL_Tab` key via subclassed input widget `MyInput`.
-- Lists matching filenames from current directory using `opendir()` + `readdir()`.
-- If only one match, auto-fills the filename.
-- If multiple, prints list of options to output area and allows numeric selection.
-
----
-
-## 9. MultiWatch Command
+## 5. Output Redirection
 
 ### Goal
-Run and monitor multiple commands simultaneously with periodic refresh.
+Support redirection using `> filename` to send output into a file.
 
-### Design
-- Syntax:  
-  ```bash
-  multiWatch [-n seconds] ["cmd1", "cmd2", "cmd3"]
-  ```
-- Implemented via `parseMultiWatch()` and `executeMultiWatch()`.
-- Uses background child processes writing to temporary files (`.temp.pid_index.txt`).
-- A timer (`multiWatchMonitor()`) periodically reads output and displays updates with timestamps.
-- **Ctrl+C** stops all running multiWatch processes.
-- `-n` flag sets custom refresh interval (default = 3 seconds).
+### Design Idea
+The same `redirect()` function handles output redirection by replacing `STDOUT_FILENO` with an open file descriptor created using `O_WRONLY | O_CREAT | O_TRUNC`.
+
+### Core Concept
+This modular logic allows combined redirection (`cmd < in.txt > out.txt`) by applying file manipulations before `execvp`.
 
 ---
 
-## 10. Unicode and Font Support
+## 6. Pipe Implementation
 
-### Design
-- Uses **Noto Devanagari** font for full Unicode rendering.
-- Set globally via:
-  ```cpp
-  Fl::set_font(FL_FREE_FONT, "/usr/share/fonts/truetype/noto/NotoSerifDevanagari-ExtraCondensedBlack.ttf");
-  ```
-- Ensures Hindi/Unicode text displays correctly.
+### Goal
+Enable pipeline command execution (`cmd1 | cmd2 | cmd3`).
 
----
+### Design Idea
+A custom `pipes()` function creates N−1 pipes for N commands. Each child process connects to appropriate pipe ends using `dup2()`. After forking, `execvp()` runs each stage, chaining commands together like Bash’s pipe operator.
 
-## 11. Ubuntu-Style GUI Theme
-
-### Design
-- Dark purple background (`#300A24`), white text, flat minimal design.
-- Defined in constants:
-  ```cpp
-  #define UBUNTU_BG fl_rgb_color(48, 10, 36)
-  #define UBUNTU_TEXT FL_WHITE
-  ```
-- Output and input widgets styled with `FL_FLAT_BOX`.
-- Uses flat black border between tabs and content.
-- Buttons (“+”, “×”) colored in purple with orange hover feedback.
+### Core Concept
+Standard UNIX inter-process communication is reconstructed using low-level syscalls, showing how separate processes can form continuous data streams.
 
 ---
 
-## 12. Overall Flow
+## 7. multiWatch Command
 
-### Initialization
-1. Program creates FLTK window, sets color theme.
-2. Initializes tab system with one default tab.
-3. Sets keyboard shortcut handler (`Fl::add_handler(shortcuts)`).
-4. Displays GUI and runs event loop (`Fl::run()`).
+### Goal
+Provide a custom multi-process watch utility to monitor multiple commands in parallel at fixed intervals.
 
-### Runtime
-- User types command → handled by `handleEnter()`.
-- Built-in commands processed directly.
-- Other commands executed via `startCommand()` asynchronously.
-- Output displayed live in `Fl_Multiline_Output`.
-- Tabs can be switched, closed, or opened dynamically.
+### Design Idea
+The function `executeMultiWatch()` starts each command in an infinite loop via `fork()` children that append command output to unique temporary files. 
+An active `MultiWatchData` structure maintains state and timer-based polling (`multiWatchMonitor()` reads appended frames). 
+
+### Core Concept
+Implements concurrent command monitoring using **periodic polling + child process management**, leveraging `Fl::add_timeout()` for scheduled checks.
 
 ---
 
-## 13. Error Handling and Safety
+## 8. Line Navigation with Ctrl+A and Ctrl+E
 
-- Each child process forked safely with pipe close checks.
-- Prevents closing the last tab (`fl_alert()` message).
-- Cleans up zombie processes via `waitpid(WNOHANG)`.
-- Ensures proper memory and file descriptor cleanup.
+### Goal
+Allow cursor movement to the beginning or end of the current line using `Ctrl+A` and `Ctrl+E`.
+
+### Design Idea
+Handled in `MyInput::handle()` which overrides FLTK’s keyboard event. `Ctrl+A` moves the cursor after the prompt (`>` marker), while `Ctrl+E` moves it to the end.
+
+### Core Concept
+Keyboard event interception gives intuitive terminal navigation similar to readline behavior.
 
 ---
 
-## 14. Additional Features
+## 9. Interrupting Commands (Ctrl+C, Ctrl+Z)
 
-- **Reverse search and substring match** in history.
-- **Autocomplete selection mode** (choose by number).
-- **Unicode prompt and path expansion** (`~` → `$HOME`).
-- **Async process monitoring** via FLTK timers.
-- **User-specific persistent history** file.
+### Goal
+Send OS-level signals to running processes for termination or suspension.
+
+### Design Idea
+Implemented in the global `shortcuts()` function. Detects key combinations using `Fl::event_key()` and dispatches:
+- `SIGINT` (Ctrl+C) to kill foreground child.
+- `SIGTSTP` (Ctrl+Z) to suspend running child. 
+It gracefully cleans up pipes and reactivates input.
+
+### Core Concept
+Bridges GUI input with process control using POSIX signal mechanisms integrated via FLTK event handlers.
+
+---
+
+## 10. Searchable Shell History
+
+### Goal
+Implement a persistent, reverse-searchable command history (`Ctrl+R`).
+
+### Design Idea
+History stored in `~/.myterm_history` file using `loadHistory()` and `saveToHistory()`. 
+`searchHistory()` applies substring and longest-common-substring search logic to find nearest matches.
+
+### Core Concept
+Implements lightweight persistent shell-like history using string comparison; includes fuzzy match fallback when no exact result is found.
+
+---
+
+## 11. Autocomplete Feature
+
+### Goal
+Provide filename-based tab completion using the `Tab` key.
+
+### Design Idea
+The input widget intercepts Tab presses, extracts the last token, and scans the current directory using `opendir()` and `readdir()`. 
+If:
+- **One match:** Auto-fills directly. 
+- **Multiple matches:** Displays numbered suggestion list in output and activates autocomplete selection mode.
+
+### Core Concept
+Implements command-line autocompletion logic linked with filesystem directory iteration, making user experience interactive and dynamic.
 
 ---
 
 ## Conclusion
 
-MyTerm demonstrates a complete integration of **process control**, **GUI event handling**, and **terminal features** using **C++ and FLTK**.  
-It merges Unix-like shell functionality with a responsive graphical interface.
+The **MyTerm** project demonstrates a full-fledged shell emulator that integrates:
+- FLTK GUI 
+- UNIX process and signal handling 
+- Asynchronous I/O and pipes 
+- Advanced usability features (autocomplete, history, multitasking) 
+
+The design successfully bridges GUI event-based loops with low-level POSIX system calls, giving a complete learning experience in operating system-level programming and event-driven design.
+
+
